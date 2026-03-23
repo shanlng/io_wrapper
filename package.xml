@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>xr_io</name>
+  <version>1.0.0</version>
+  <description> ROS-agnostic generic IO device multiplexing library. Provides an epoll-based IoManager singleton,
+    abstract IoDevice base class, SocketCanDevice (CAN/CAN FD), and SerialDevice (POSIX termios) implementations. Can be
+    used in any C++ program — ROS2 nodes, standalone executables, etc. </description>
+  <maintainer email="shanliang@x2robot.com">xr</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- No runtime ROS dependencies — the library uses only POSIX/Linux APIs
+       (epoll, eventfd, SocketCAN, termios) which are provided by glibc. -->
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
