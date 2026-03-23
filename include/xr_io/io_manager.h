@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "xr_io/io_device.h"
 
@@ -21,12 +22,21 @@ namespace xr::io {
 ///
 ///   auto can = std::make_shared<xr::io::SocketCanDevice>(
 ///       xr::io::CanDeviceConfig{"can0", /*enable_canfd=*/true});
-///   mgr.registerDevice(can,
+///
+///   // 1. Open device and register with epoll (no callbacks yet).
+///   mgr.registerDevice(can);
+///
+///   // 2. Attach one or more subscribers (first or additional, same API).
+///   mgr.addSubscriber("can:can0",
 ///       [](const std::string& id, const uint8_t* d, size_t n) {
-///           // handle CAN frame bytes
+///           // motor driver handler
 ///       },
 ///       [](const std::string& id, int err, const std::string& msg) {
-///           // handle device error
+///           // error handler
+///       });
+///   mgr.addSubscriber("can:can0",
+///       [](const std::string& id, const uint8_t* d, size_t n) {
+///           // torque sensor handler on the same bus
 ///       });
 ///
 ///   mgr.start();          // launches epoll background thread
@@ -59,21 +69,32 @@ class IoManager {
 
     /// Register an IoDevice and open it.
     ///
-    /// Calls device->open().  On success, adds the fd to epoll and stores the
-    /// callbacks.  The device is identified by device->deviceId() — registering
-    /// the same id twice returns false without opening the device again.
+    /// Calls device->open(), adds the fd to epoll, and stores the device.
+    /// No callbacks are attached here — use addSubscriber() for that.
+    /// The device is identified by device->deviceId(); registering the same
+    /// id twice returns false without re-opening the device.
     ///
-    /// @param device    Shared ownership; IoManager holds a reference until
-    ///                  unregisterDevice() / stop().
-    /// @param read_cb   Called on the epoll thread when data arrives.  Must not
-    ///                  be null.
-    /// @param error_cb  Optional.  Called on the epoll thread on EPOLLERR /
-    ///                  EPOLLHUP.  The device is automatically unregistered and
-    ///                  closed before this callback fires.
+    /// @param device  Shared ownership; IoManager holds a reference until
+    ///                unregisterDevice() / stop().
     /// @return true on success.
-    bool registerDevice(std::shared_ptr<IoDevice> device,
-                        ReadCallback read_cb,
-                        ErrorCallback error_cb = nullptr);
+    bool registerDevice(std::shared_ptr<IoDevice> device);
+
+    /// Subscribe to data and error events from a registered device.
+    ///
+    /// Can be called any number of times on the same device_id to attach
+    /// multiple consumers (e.g. different logical devices sharing one CAN bus).
+    /// Works identically for the first and all subsequent subscribers.
+    ///
+    /// @param device_id  The deviceId() of an already-registered IoDevice.
+    /// @param read_cb    Called on the epoll thread when data arrives.  Must not
+    ///                   be null.
+    /// @param error_cb   Optional.  Called on the epoll thread on EPOLLERR /
+    ///                   EPOLLHUP.  The device is automatically unregistered and
+    ///                   closed before this callback fires.
+    /// @return true if the device was found and the callbacks were appended.
+    bool addSubscriber(const std::string& device_id,
+                       ReadCallback read_cb,
+                       ErrorCallback error_cb = nullptr);
 
     /// Unregister a device by its deviceId().
     ///
@@ -114,9 +135,9 @@ class IoManager {
     // thread and the API threads can share ownership safely.
     struct DeviceEntry {
         std::shared_ptr<IoDevice> device;
-        ReadCallback read_cb;
-        ErrorCallback error_cb;
-        std::mutex write_mutex;  ///< Serialises concurrent writeData() calls.
+        std::vector<ReadCallback> read_cbs;   ///< All subscribers' read callbacks.
+        std::vector<ErrorCallback> error_cbs; ///< All subscribers' error callbacks (may be empty).
+        std::mutex write_mutex;               ///< Serialises concurrent writeData() calls.
     };
 
     int epoll_fd_ = -1;

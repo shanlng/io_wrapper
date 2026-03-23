@@ -15,6 +15,7 @@
 ///
 /// Expected output on success:
 ///   [xr_io] Registering device can:vcan0 ...
+///   [xr_io] Subscriber added.
 ///   [xr_io] IoManager started.
 ///   [xr_io] Sending CAN frame id=0x123 dlc=4 data=DE AD BE EF
 ///   [RX can:vcan0] id=0x123 dlc=4  DE AD BE EF
@@ -74,7 +75,7 @@ int main(int argc, char* argv[]) {
 
     // ── 4. Register & start ──────────────────────────────────────────────────
     std::printf("[xr_io] Registering device %s ...\n", dev->deviceId().c_str());
-    if (!mgr.registerDevice(dev, read_cb, err_cb)) {
+    if (!mgr.registerDevice(dev)) {
         std::fprintf(stderr, "[xr_io] Failed to open %s.\n"
                              "Make sure the interface is up:\n"
                              "  sudo modprobe vcan\n"
@@ -83,6 +84,14 @@ int main(int argc, char* argv[]) {
                      iface.c_str(), iface.c_str(), iface.c_str());
         return 1;
     }
+
+    const std::string device_id = "can:" + iface;
+    if (!mgr.addSubscriber(device_id, read_cb, err_cb)) {
+        std::fprintf(stderr, "[xr_io] addSubscriber failed.\n");
+        mgr.unregisterDevice(device_id);
+        return 1;
+    }
+    std::printf("[xr_io] Subscriber added.\n");
 
     mgr.start();
     std::printf("[xr_io] IoManager started.\n");
@@ -100,7 +109,6 @@ int main(int argc, char* argv[]) {
     printHex(tx.data, tx.can_dlc);
     std::printf("\n");
 
-    const std::string device_id = "can:" + iface;
     ssize_t written = mgr.write(device_id,
                                 reinterpret_cast<const uint8_t*>(&tx),
                                 sizeof(struct can_frame));

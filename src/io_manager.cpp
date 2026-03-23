@@ -1,5 +1,6 @@
 #include "xr_io/io_manager.h"
 #include <cerrno>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 
@@ -77,9 +78,9 @@ IoManager::~IoManager()
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-bool IoManager::registerDevice(std::shared_ptr<IoDevice> device, ReadCallback read_cb, ErrorCallback error_cb)
+bool IoManager::registerDevice(std::shared_ptr<IoDevice> device)
 {
-    if (!device || !read_cb) return false;
+    if (!device) return false;
 
     const std::string id = device->deviceId();
 
@@ -104,8 +105,6 @@ bool IoManager::registerDevice(std::shared_ptr<IoDevice> device, ReadCallback re
 
     auto entry = std::make_shared<DeviceEntry>();
     entry->device = std::move(device);
-    entry->read_cb = std::move(read_cb);
-    entry->error_cb = std::move(error_cb);
 
     struct epoll_event ev
     {
@@ -121,6 +120,23 @@ bool IoManager::registerDevice(std::shared_ptr<IoDevice> device, ReadCallback re
     // Store the same shared_ptr in both maps (do not move).
     fd_map_[fd] = entry;
     id_map_[id] = entry;
+    return true;
+}
+
+bool IoManager::addSubscriber(const std::string& device_id, ReadCallback read_cb, ErrorCallback error_cb)
+{
+    if (!read_cb) return false;
+
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    auto it = id_map_.find(device_id);
+    if (it == id_map_.end()) return false;
+
+    auto& entry = it->second;
+    entry->read_cbs.push_back(std::move(read_cb));
+    if (error_cb)
+    {
+        entry->error_cbs.push_back(std::move(error_cb));
+    }
     return true;
 }
 
@@ -258,7 +274,29 @@ void IoManager::handleRead(int fd)
     ssize_t n = entry->device->readData(buf, sizeof(buf));
     if (n > 0)
     {
-        entry->read_cb(entry->device->deviceId(), buf, static_cast<size_t>(n));
+        for (auto& cb : entry->read_cbs)
+        {
+            cb(entry->device->deviceId(), buf, static_cast<size_t>(n));
+        }
+    }
+    else if (n < 0)
+    {
+        // Hard read error — unregister device and fire error callbacks.
+        std::string device_id = entry->device->deviceId();
+        {
+            std::lock_guard<std::mutex> lock(registry_mutex_);
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            fd_map_.erase(fd);
+            id_map_.erase(device_id);
+        }
+        {
+            std::lock_guard<std::mutex> wlock(entry->write_mutex);
+            entry->device->close();
+        }
+        for (auto& cb : entry->error_cbs)
+        {
+            cb(device_id, errno, "read failed");
+        }
     }
 }
 
@@ -282,6 +320,11 @@ void IoManager::handleError(int fd, uint32_t epoll_events)
         id_map_.erase(device_id);
     }
 
+    // Get the actual socket error before closing.
+    int sock_err = EIO;
+    socklen_t err_len = sizeof(sock_err);
+    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
+
     // Close the device while holding its write_mutex to prevent a concurrent
     // write() from using a fd that is about to be closed.
     {
@@ -289,12 +332,14 @@ void IoManager::handleError(int fd, uint32_t epoll_events)
         entry->device->close();
     }
 
-    // Fire the error callback outside of all locks to avoid potential deadlocks.
-    if (entry->error_cb)
+    // Fire error callbacks outside of all locks to avoid potential deadlocks.
     {
-        const int err_code = (epoll_events & EPOLLERR) ? EIO : ENODEV;
-        const std::string msg = (epoll_events & EPOLLHUP) ? "device hangup" : "device error";
-        entry->error_cb(device_id, err_code, msg);
+        const char* err_str = ::strerror(sock_err);
+        std::string msg = (epoll_events & EPOLLHUP) ? "device hangup" : err_str;
+        for (auto& cb : entry->error_cbs)
+        {
+            cb(device_id, sock_err, msg);
+        }
     }
 }
 
