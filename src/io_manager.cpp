@@ -320,10 +320,8 @@ void IoManager::handleError(int fd, uint32_t epoll_events)
         id_map_.erase(device_id);
     }
 
-    // Get the actual socket error before closing.
-    int sock_err = EIO;
-    socklen_t err_len = sizeof(sock_err);
-    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &sock_err, &err_len);
+    // Capture errno before any further syscall may overwrite it.
+    int sock_err = (errno != 0) ? errno : EIO;
 
     // Close the device while holding its write_mutex to prevent a concurrent
     // write() from using a fd that is about to be closed.
