@@ -316,6 +316,7 @@ void IoManager::handleRead(int fd)
         if (it == fd_map_.end()) return;
         entry = it->second;
     }
+    XR_IO_LOG_DEBUG(*this, "handleRead: '%s' fd=%d", entry->device->deviceId().c_str(), fd);
     // Read outside the registry lock to avoid blocking register/unregister.
     // readData() returns 0 on EAGAIN and -1 on hard errors.
     uint8_t buf[kReadBufSize];
