@@ -47,6 +47,8 @@ IoManager::IoManager()
         ::close(epoll_fd_);
         throw std::system_error(errno, std::system_category(), "epoll_ctl ADD eventfd failed");
     }
+
+    XR_IO_LOG_DEBUG(*this, "IoManager created, epoll_fd=%d event_fd=%d", epoll_fd_, event_fd_);
 }
 
 IoManager::~IoManager()
@@ -56,6 +58,10 @@ IoManager::~IoManager()
     // Close all remaining devices.
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
+        if (!id_map_.empty())
+        {
+            XR_IO_LOG_WARN(*this, "IoManager destroying with %zu device(s) still registered", id_map_.size());
+        }
         for (auto& [id, entry] : id_map_)
         {
             entry->device->close();
@@ -74,6 +80,8 @@ IoManager::~IoManager()
         ::close(epoll_fd_);
         epoll_fd_ = -1;
     }
+
+    XR_IO_LOG_DEBUG(*this, "IoManager destroyed");
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -88,17 +96,20 @@ bool IoManager::registerDevice(std::shared_ptr<IoDevice> device)
 
     if (id_map_.count(id))
     {
+        XR_IO_LOG_WARN(*this, "registerDevice: '%s' already registered, ignoring", id.c_str());
         return false;  // Already registered.
     }
 
     if (!device->open())
     {
+        XR_IO_LOG_ERROR(*this, "registerDevice: '%s' open() failed", id.c_str());
         return false;
     }
 
     int fd = device->getFd();
     if (fd < 0)
     {
+        XR_IO_LOG_ERROR(*this, "registerDevice: '%s' getFd() returned invalid fd", id.c_str());
         device->close();
         return false;
     }
@@ -113,6 +124,8 @@ bool IoManager::registerDevice(std::shared_ptr<IoDevice> device)
     ev.data.fd = fd;
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) < 0)
     {
+        XR_IO_LOG_ERROR(*this, "registerDevice: epoll_ctl ADD failed for '%s' fd=%d: %s", id.c_str(), fd,
+                        ::strerror(errno));
         entry->device->close();
         return false;
     }
@@ -120,16 +133,26 @@ bool IoManager::registerDevice(std::shared_ptr<IoDevice> device)
     // Store the same shared_ptr in both maps (do not move).
     fd_map_[fd] = entry;
     id_map_[id] = entry;
+
+    XR_IO_LOG_INFO(*this, "registerDevice: '%s' registered (fd=%d)", id.c_str(), fd);
     return true;
 }
 
 bool IoManager::addSubscriber(const std::string& device_id, ReadCallback read_cb, ErrorCallback error_cb)
 {
-    if (!read_cb) return false;
+    if (!read_cb)
+    {
+        XR_IO_LOG_WARN(*this, "addSubscriber: '%s' null read callback", device_id.c_str());
+        return false;
+    }
 
     std::lock_guard<std::mutex> lock(registry_mutex_);
     auto it = id_map_.find(device_id);
-    if (it == id_map_.end()) return false;
+    if (it == id_map_.end())
+    {
+        XR_IO_LOG_WARN(*this, "addSubscriber: '%s' not found", device_id.c_str());
+        return false;
+    }
 
     auto& entry = it->second;
     entry->read_cbs.push_back(std::move(read_cb));
@@ -137,6 +160,9 @@ bool IoManager::addSubscriber(const std::string& device_id, ReadCallback read_cb
     {
         entry->error_cbs.push_back(std::move(error_cb));
     }
+
+    XR_IO_LOG_DEBUG(*this, "addSubscriber: '%s' (read_cbs=%zu, error_cbs=%zu)", device_id.c_str(),
+                    entry->read_cbs.size(), entry->error_cbs.size());
     return true;
 }
 
@@ -148,7 +174,11 @@ bool IoManager::unregisterDevice(const std::string& device_id)
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
         auto it = id_map_.find(device_id);
-        if (it == id_map_.end()) return false;
+        if (it == id_map_.end())
+        {
+            XR_IO_LOG_WARN(*this, "unregisterDevice: '%s' not found", device_id.c_str());
+            return false;
+        }
 
         entry = it->second;
         fd = entry->device->getFd();
@@ -165,6 +195,8 @@ bool IoManager::unregisterDevice(const std::string& device_id)
         std::lock_guard<std::mutex> wlock(entry->write_mutex);
         entry->device->close();
     }
+
+    XR_IO_LOG_INFO(*this, "unregisterDevice: '%s' removed (fd=%d)", device_id.c_str(), fd);
     return true;
 }
 
@@ -174,12 +206,21 @@ ssize_t IoManager::write(const std::string& device_id, const uint8_t* data, size
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
         auto it = id_map_.find(device_id);
-        if (it == id_map_.end()) return -1;
+        if (it == id_map_.end())
+        {
+            XR_IO_LOG_WARN(*this, "write: '%s' not found", device_id.c_str());
+            return -1;
+        }
         entry = it->second;
     }
     // Serialise concurrent writes to the same device.
     std::lock_guard<std::mutex> wlock(entry->write_mutex);
-    return entry->device->writeData(data, len);
+    ssize_t n = entry->device->writeData(data, len);
+    if (n < 0)
+    {
+        XR_IO_LOG_ERROR(*this, "write: '%s' failed: %s", device_id.c_str(), ::strerror(errno));
+    }
+    return n;
 }
 
 std::shared_ptr<IoDevice> IoManager::getDevice(const std::string& device_id) const
@@ -195,9 +236,11 @@ void IoManager::start()
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
     {
+        XR_IO_LOG_DEBUG(*this, "start: already running, no-op");
         return;  // Already running — no-op.
     }
     epoll_thread_ = std::thread(&IoManager::epollLoop, this);
+    XR_IO_LOG_INFO(*this, "start: epoll thread launched");
 }
 
 void IoManager::stop()
@@ -207,6 +250,7 @@ void IoManager::stop()
     {
         return;  // Not running — no-op.
     }
+    XR_IO_LOG_INFO(*this, "stop: stopping epoll thread");
     // Wake the blocked epoll_wait.
     const uint64_t wake_val = 1;
     if (event_fd_ >= 0)
@@ -217,6 +261,7 @@ void IoManager::stop()
     {
         epoll_thread_.join();
     }
+    XR_IO_LOG_DEBUG(*this, "stop: epoll thread joined");
 }
 
 // ─── epoll event loop ─────────────────────────────────────────────────────────
@@ -225,12 +270,14 @@ void IoManager::epollLoop()
 {
     struct epoll_event events[kMaxEpollEvents];
 
+    XR_IO_LOG_DEBUG(*this, "epollLoop: entered");
     while (running_.load(std::memory_order_acquire))
     {
         int n = ::epoll_wait(epoll_fd_, events, kMaxEpollEvents, /*timeout_ms=*/-1);
         if (n < 0)
         {
             if (errno == EINTR) continue;
+            XR_IO_LOG_ERROR(*this, "epollLoop: epoll_wait failed: %s", ::strerror(errno));
             break;  // Fatal error; avoid busy-looping.
         }
 
@@ -257,6 +304,7 @@ void IoManager::epollLoop()
             }
         }
     }
+    XR_IO_LOG_DEBUG(*this, "epollLoop: exited");
 }
 
 void IoManager::handleRead(int fd)
@@ -274,6 +322,7 @@ void IoManager::handleRead(int fd)
     ssize_t n = entry->device->readData(buf, sizeof(buf));
     if (n > 0)
     {
+        XR_IO_LOG_DEBUG(*this, "handleRead: '%s' read %zd bytes", entry->device->deviceId().c_str(), n);
         for (auto& cb : entry->read_cbs)
         {
             cb(entry->device->deviceId(), buf, static_cast<size_t>(n));
@@ -283,6 +332,7 @@ void IoManager::handleRead(int fd)
     {
         // Hard read error — unregister device and fire error callbacks.
         std::string device_id = entry->device->deviceId();
+        XR_IO_LOG_ERROR(*this, "handleRead: '%s' read failed: %s", device_id.c_str(), ::strerror(errno));
         {
             std::lock_guard<std::mutex> lock(registry_mutex_);
             ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
@@ -322,6 +372,9 @@ void IoManager::handleError(int fd, uint32_t epoll_events)
 
     // Capture errno before any further syscall may overwrite it.
     int sock_err = (errno != 0) ? errno : EIO;
+
+    XR_IO_LOG_WARN(*this, "handleError: '%s' fd=%d events=0x%x errno=%d (%s)", device_id.c_str(), fd, epoll_events,
+                   sock_err, ::strerror(sock_err));
 
     // Close the device while holding its write_mutex to prevent a concurrent
     // write() from using a fd that is about to be closed.

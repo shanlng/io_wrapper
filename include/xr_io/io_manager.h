@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "xr_io/io_device.h"
+#include "xr_io/logger.h"
 
 namespace xr::io {
 
@@ -56,8 +57,9 @@ namespace xr::io {
 ///   by a per-device mutex without blocking other devices.
 /// - ReadCallback and ErrorCallback are invoked on the epoll thread; do not
 ///   call registerDevice() or unregisterDevice() from within them (deadlock).
-class IoManager {
- public:
+class IoManager
+{
+   public:
     /// Return the process-wide singleton instance.
     static IoManager& instance();
 
@@ -92,9 +94,7 @@ class IoManager {
     ///                   EPOLLHUP.  The device is automatically unregistered and
     ///                   closed before this callback fires.
     /// @return true if the device was found and the callbacks were appended.
-    bool addSubscriber(const std::string& device_id,
-                       ReadCallback read_cb,
-                       ErrorCallback error_cb = nullptr);
+    bool addSubscriber(const std::string& device_id, ReadCallback read_cb, ErrorCallback error_cb = nullptr);
 
     /// Unregister a device by its deviceId().
     ///
@@ -119,11 +119,34 @@ class IoManager {
     /// All registered devices remain registered; only the event loop stops.
     void stop();
 
-    bool isRunning() const noexcept {
-        return running_.load(std::memory_order_acquire);
+    bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
+
+    /// Set a custom log callback.  Pass nullptr to restore the default stderr logger.
+    void setLogger(LogCallback cb)
+    {
+        std::lock_guard<std::mutex> lock(log_mutex_);
+        log_cb_ = std::move(cb);
     }
 
- private:
+    /// Internal: dispatch a log message through the registered callback.
+    void log(LogLevel level, const char* file, int line, const char* func, const char* msg) const
+    {
+        LogCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(log_mutex_);
+            cb = log_cb_;
+        }
+        if (cb)
+        {
+            cb(level, file, line, func, msg);
+        }
+        else
+        {
+            detail::defaultLogSink(level, file, line, func, msg);
+        }
+    }
+
+   private:
     IoManager();
     ~IoManager();
 
@@ -133,11 +156,12 @@ class IoManager {
 
     // Per-device registration record held as a shared_ptr so that the epoll
     // thread and the API threads can share ownership safely.
-    struct DeviceEntry {
+    struct DeviceEntry
+    {
         std::shared_ptr<IoDevice> device;
-        std::vector<ReadCallback> read_cbs;   ///< All subscribers' read callbacks.
-        std::vector<ErrorCallback> error_cbs; ///< All subscribers' error callbacks (may be empty).
-        std::mutex write_mutex;               ///< Serialises concurrent writeData() calls.
+        std::vector<ReadCallback> read_cbs;    ///< All subscribers' read callbacks.
+        std::vector<ErrorCallback> error_cbs;  ///< All subscribers' error callbacks (may be empty).
+        std::mutex write_mutex;                ///< Serialises concurrent writeData() calls.
     };
 
     int epoll_fd_ = -1;
@@ -148,6 +172,10 @@ class IoManager {
 
     /// Protects fd_map_ and id_map_ against concurrent register / unregister.
     mutable std::mutex registry_mutex_;
+
+    /// Logger state.
+    mutable std::mutex log_mutex_;
+    LogCallback log_cb_;  ///< Custom logger; null = use default stderr sink.
 
     /// Hot-path lookup inside the epoll handler: fd → DeviceEntry.
     std::unordered_map<int, std::shared_ptr<DeviceEntry>> fd_map_;
